@@ -25,7 +25,7 @@ GRAVITY = np.array([0, 0, -9.8])
 UP = np.array([0, 0, 1.0])  # floor normal
 TANGENTS = [np.array([1.0, 0, 0]), np.array([0, 1.0, 0])]  # the two sideways directions along the floor
 
-I_body = DICE_MASS/12*np.array([
+I_body = DICE_MASS/12 * DICE_SIZE**2 *np.array([
     [2,0,0],
     [0,2,0],
     [0,0,2]
@@ -183,7 +183,9 @@ def dice_steps(num_steps, num_dice):
     start_phi = np.random.uniform(0, 2*np.pi)
     start_q = quat_mul(quat_from_axis_angle([0,0,1], start_theta),
                        quat_from_axis_angle([1,0,0], start_phi))
-    start_L = np.array([0.05*np.random.random()-0.1,0.02*np.random.random()-0.01,0]) # x, y, z
+    R = quat_to_matrix(start_q)
+    start_omega = np.random.uniform(-15, 15, size=3) # x, y, z
+    start_L = R @ I_body @ R.T @ start_omega
     state = (start_pos, start_q, start_L) # orientation is a unit quaternion
 
     steps = [state]
