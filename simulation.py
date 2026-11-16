@@ -28,6 +28,51 @@ def star_mult(vec, mat):
         [-vec[1], vec[0], 0]
     ]) @ mat
 
+# Quaternions are stored as np.array([w, x, y, z]) (scalar first).
+
+def quat_mul(a, b):
+    """Hamilton product a ⊗ b. Represents 'rotate by b, then by a'."""
+    aw, ax, ay, az = a
+    bw, bx, by, bz = b
+    return np.array([
+        aw*bw - ax*bx - ay*by - az*bz,
+        aw*bx + ax*bw + ay*bz - az*by,
+        aw*by - ax*bz + ay*bw + az*bx,
+        aw*bz + ax*by - ay*bx + az*bw,
+    ])
+
+def quat_from_axis_angle(axis, angle):
+    axis = np.asarray(axis, dtype=float)
+    axis = axis / np.linalg.norm(axis)
+    return np.concatenate(([np.cos(angle/2)], np.sin(angle/2)*axis))
+
+def quat_to_matrix(q):
+    """Rotation matrix for a unit quaternion."""
+    w, x, y, z = q
+    return np.array([
+        [1 - 2*(y*y + z*z),     2*(x*y - w*z),     2*(x*z + w*y)],
+        [    2*(x*y + w*z), 1 - 2*(x*x + z*z),     2*(y*z - w*x)],
+        [    2*(x*z - w*y),     2*(y*z + w*x), 1 - 2*(x*x + y*y)],
+    ])
+
+def integrate_orientation(q, omega, dt):
+    """
+    Advance unit quaternion q by one timestep, given world-frame angular
+    velocity omega (rad/s), held constant over the step.
+    """
+    # Exact approach: rotate q by the small rotation the die makes this step.
+    omega_norm = np.linalg.norm(omega)
+    if omega_norm == 0.0:
+        return q  # not spinning: orientation unchanged
+
+    angle = np.linalg.norm(omega) * dt
+
+    axis = omega / omega_norm
+
+    rotation = quat_from_axis_angle(axis, angle)
+
+    return quat_mul(rotation, q)
+
 def dice_coordinates(x_com, rot):
     points = DICE_SIZE*(np.array([
             [0,0,0],[1,0,0],[1,1,0],[0,1,0],
@@ -46,49 +91,38 @@ def dice_steps(num_steps, num_dice):
                           0,0,0]) # x, y, z, px, py, pz
     start_theta = np.random.uniform(0, np.pi/2.0)
     start_phi = np.random.uniform(0, 2*np.pi)
-    start_rot = np.eye(3) @ np.array([
-        [np.cos(start_theta),-np.sin(start_theta),0],
-        [np.sin(start_theta),np.cos(start_theta),0],
-        [0,0,1]
-    ]) @ np.array([
-        [1,0,0],
-        [0,np.cos(start_phi),-np.sin(start_phi)],
-        [0,np.sin(start_phi),np.cos(start_phi)]
-    ])
+    start_q = quat_mul(quat_from_axis_angle([0,0,1], start_theta),
+                       quat_from_axis_angle([1,0,0], start_phi))
     start_L = np.array([0.05*np.random.random()-0.1,0.02*np.random.random()-0.01,0]) # x, y, z
-    # start_L = np.array([0,0,0.0])
     force = np.array([0,0,-DICE_MASS*9.8])
     torque = np.array([0,0,0])
-    state = (start_pos, start_rot, start_L)
-    
+    state = (start_pos, start_q, start_L) # orientation is a unit quaternion
+
     def dydt(state, force, torque):
-        I = state[1] @ I_body @ state[1].T
-        omega = (np.linalg.inv(I) @ state[2].T).T
         dxdt = np.array([
             state[0][3]/DICE_MASS, state[0][4]/DICE_MASS, state[0][5]/DICE_MASS,
             force[0], force[1], force[2]
         ])
-        dRdt = star_mult(omega, state[1])
         dLdt = torque
-        return (dxdt, dRdt, dLdt)
+        return (dxdt, dLdt)
 
     steps = [state]
     for _ in range(num_steps-1):
+        rot = quat_to_matrix(state[1])
+        I = rot @ I_body @ rot.T
+        omega = np.linalg.solve(I, state[2])
         deriv = dydt(state, force, torque)
         new_state = [
             state[0] + deriv[0]*DT,
-            state[1] + deriv[1]*DT,
-            state[2] + deriv[2]*DT
+            integrate_orientation(state[1], omega, DT),
+            state[2] + deriv[1]*DT
         ]
         x0 = state[0][:3]
-        rot = state[1]
         coords = dice_coordinates(x0, rot)
 
         contact_points = 0
         under_floor = 0
         linear_impulse = 0
-        I = state[1] @ I_body @ state[1].T
-        omega = (np.linalg.inv(I) @ state[2].T).T
         lowest_point = -1
         for i in range(len(coords)):
             point = coords[i]

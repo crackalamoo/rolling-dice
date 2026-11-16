@@ -44,7 +44,7 @@ def draw_dice(num_steps, num_dice):
 
     for step in steps:
         x0 = step[0][:3]
-        rot = step[1]
+        rot = quat_to_matrix(step[1])
         drawing = draw_dice_coordinates(x0, rot)
         drawings.append(drawing.T)
         scatter = spot_coordinates(x0, rot)
