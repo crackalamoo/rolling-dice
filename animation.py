@@ -42,17 +42,16 @@ def draw_dice(num_steps, num_dice):
     scatters = []
     raw_points = []
 
-    for step in steps:
-        x0 = step[0][:3]
-        rot = quat_to_matrix(step[1])
-        drawing = draw_dice_coordinates(x0, rot)
-        drawings.append(drawing.T)
-        scatter = spot_coordinates(x0, rot)
-        scatters.append(scatter.T)
-        raw_p = dice_coordinates(x0, rot)
-        raw_points.append(raw_p.T)
+    for die in range(num_dice):
+        die_drawing, die_scatter, die_raw = [], [], []
+        for step in steps:
+            x0 = step[die][0][:3]
+            rot = quat_to_matrix(step[die][1])
+            die_drawing.append(draw_dice_coordinates(x0, rot).T)
+            die_scatter.append(spot_coordinates(x0, rot).T)
+            die_raw.append(dice_coordinates(x0, rot).T)
+        drawings.append(np.array(die_drawing))
+        scatters.append(np.array(die_scatter))
+        raw_points.append(np.array(die_raw))
 
-    drawings = np.array(drawings)
-    scatters = np.array(scatters)
-    raw_points = np.array(raw_points)
-    return [drawings], [scatters], [raw_points]
+    return drawings, scatters, raw_points

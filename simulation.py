@@ -188,42 +188,55 @@ def solve_contacts(v, omega, contacts, depths, I_inv):
     return v, omega
 
 
-def dice_steps(num_steps, num_dice):
-    start_pos = np.array([2*np.random.random()-1,2*np.random.random()-1,0.8,
-                          0,0,0]) # x, y, z, px, py, pz
+def random_start_state():
+    """A random toss: position above the floor, random orientation and spin, at rest otherwise."""
+    start_pos = np.array([np.random.uniform(-1, 1), np.random.uniform(-1, 1), 0.8,
+                          0, 0, 0]) # x, y, z, px, py, pz
     start_theta = np.random.uniform(0, np.pi/2.0)
     start_phi = np.random.uniform(0, 2*np.pi)
     start_q = quat_mul(quat_from_axis_angle([0,0,1], start_theta),
                        quat_from_axis_angle([1,0,0], start_phi))
     R = quat_to_matrix(start_q)
-    start_omega = np.random.uniform(-15, 15, size=3) # x, y, z
+    start_omega = np.random.uniform(-15, 15, size=3) # rad/s, x, y, z; real throws ~12-30
     start_L = R @ I_body @ R.T @ start_omega
-    state = (start_pos, start_q, start_L) # orientation is a unit quaternion
+    return (start_pos, start_q, start_L) # orientation is a unit quaternion
 
-    steps = [state]
+
+def step_die(state):
+    """Advance one die by DT. Dice don't interact yet (no die-die collisions)."""
+    pos_mom, q, L = state
+    x = pos_mom[:3]
+    v = pos_mom[3:] / DICE_MASS
+    R = quat_to_matrix(q)
+    I_inv = R @ I_body_inv @ R.T
+    omega = I_inv @ L
+
+    # 1. Gravity changes the velocity.
+    v = v + GRAVITY * DT
+
+    # 2. Contacts fix the velocity so no touching corner moves into the floor.
+    touching = [c for c in dice_coordinates(x, R) if c[2] <= 0]
+    contacts = [c - x for c in touching]
+    depths = [-c[2] for c in touching]
+    v, omega = solve_contacts(v, omega, contacts, depths, I_inv)
+
+    # 3. Move using the corrected velocity.
+    x = x + v * DT
+    q = integrate_orientation(q, omega, DT)
+
+    L = np.linalg.solve(I_inv, omega)  # back to angular momentum for storage
+    return (np.concatenate([x, DICE_MASS * v]), q, L)
+
+
+def dice_steps(num_steps, num_dice):
+    """
+    Simulate num_dice dice for num_steps steps.
+    Returns steps[step][die] = (pos_mom, q, L): all dice advance together each
+    step, so later die-die collisions can see every die at the same moment.
+    """
+    states = [random_start_state() for _ in range(num_dice)]
+    steps = [states]
     for _ in range(num_steps-1):
-        pos_mom, q, L = state
-        x = pos_mom[:3]
-        v = pos_mom[3:] / DICE_MASS
-        R = quat_to_matrix(q)
-        I_inv = R @ I_body_inv @ R.T
-        omega = I_inv @ L
-
-        # 1. Gravity changes the velocity.
-        v = v + GRAVITY * DT
-
-        # 2. Contacts fix the velocity so no touching corner moves into the floor.
-        touching = [c for c in dice_coordinates(x, R) if c[2] <= 0]
-        contacts = [c - x for c in touching]
-        depths = [-c[2] for c in touching]
-        v, omega = solve_contacts(v, omega, contacts, depths, I_inv)
-
-        # 3. Move using the corrected velocity.
-        x = x + v * DT
-        q = integrate_orientation(q, omega, DT)
-
-        L = np.linalg.solve(I_inv, omega)  # back to angular momentum for storage
-        state = (np.concatenate([x, DICE_MASS * v]), q, L)
-        steps.append(state)
-
+        states = [step_die(state) for state in states]
+        steps.append(states)
     return steps

@@ -6,6 +6,7 @@ from simulation import *
 from animation import *
 
 N_STEPS = 700
+N_DICE = 2
 TIME_SCALE = 1.0 # 1.0 is real-time animation speed
 
 def update_lines(num, step_arrs, lines, plots):
@@ -17,7 +18,7 @@ def update_lines(num, step_arrs, lines, plots):
         plot._offsets3d = (steps[num, 0], steps[num, 1], steps[num, 2])
     return lines
 
-dice = draw_dice(N_STEPS, 1)
+dice = draw_dice(N_STEPS, N_DICE)
 
 fig = plt.figure()
 ax = fig.add_subplot(projection="3d")
