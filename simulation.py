@@ -7,26 +7,21 @@ by David Baraff, Carnegie Mellon University
 """
 
 import numpy as np
-import scipy.integrate as integrate
 
 DICE_SIZE = 0.5
 DICE_MASS = 0.1
 DT = 0.01
-BOUNCE = 0.0
-COLLISION_EPS = 1e-2
+BOUNCE = 0.0  # not used by the new solver yet
+SOLVER_ITERATIONS = 10  # rounds of one-corner-at-a-time kicks per step
+GRAVITY = np.array([0, 0, -9.8])
+UP = np.array([0, 0, 1.0])  # floor normal
 
 I_body = DICE_MASS/12*np.array([
     [2,0,0],
     [0,2,0],
     [0,0,2]
 ])
-
-def star_mult(vec, mat):
-    return np.array([
-        [0, -vec[2], vec[1]],
-        [vec[2], 0, -vec[0]],
-        [-vec[1], vec[0], 0]
-    ]) @ mat
+I_body_inv = np.linalg.inv(I_body)
 
 # Quaternions are stored as np.array([w, x, y, z]) (scalar first).
 
@@ -63,15 +58,17 @@ def integrate_orientation(q, omega, dt):
     # Exact approach: rotate q by the small rotation the die makes this step.
     omega_norm = np.linalg.norm(omega)
     if omega_norm == 0.0:
-        return q  # not spinning: orientation unchanged
+        return q / np.linalg.norm(q)  # not spinning: orientation unchanged
 
-    angle = np.linalg.norm(omega) * dt
+    angle = omega_norm * dt
 
     axis = omega / omega_norm
 
     rotation = quat_from_axis_angle(axis, angle)
 
-    return quat_mul(rotation, q)
+    new_orientation = quat_mul(rotation, q)
+
+    return new_orientation / np.linalg.norm(new_orientation)
 
 def dice_coordinates(x_com, rot):
     points = DICE_SIZE*(np.array([
@@ -85,6 +82,65 @@ def dice_coordinates(x_com, rot):
     return coords
 
 
+# ---------------------------------------------------------------------------
+# Contacts. Notation:
+#   v      velocity of the die's center (3-vector)
+#   omega  angular velocity (3-vector, world frame)
+#   r      vector from the die's center to a touching corner
+#   I_inv  inverse inertia in world frame: R @ I_body_inv @ R.T
+# A "kick" is an impulse: an instant change in momentum.
+# ---------------------------------------------------------------------------
+
+def corner_velocity(v, omega, r):
+    """Velocity of the corner at offset r. Only [2] (up/down) matters for now."""
+    return v + np.cross(omega, r)
+
+def apply_kick(v, omega, r, kick, I_inv):
+    """
+    Apply an upward kick of size `kick` at corner r.
+    Lifts the center (v) and tilts the die (omega). Returns the new (v, omega).
+    """
+    J = kick * UP
+    return v + J / DICE_MASS, omega + I_inv @ np.cross(r, J)
+
+def kick_per_unit_speed(r, I_inv):
+    """
+    How big a kick at corner r has to be to change that corner's upward speed
+    by exactly 1 m/s, counting both the lift and the tilt it causes.
+    """
+    speed_change_per_kick = (1/DICE_MASS + np.cross(I_inv @ np.cross(r, UP), r) @ UP)
+    return 1 / speed_change_per_kick
+
+def solve_contacts(v, omega, contacts, I_inv):
+    """
+    Choose upward kicks at the touching corners so that afterwards no corner
+    moves down into the floor, and no corner's total kick is negative (no pulling).
+
+    contacts: list of r vectors (center → touching corner)
+    Returns the corrected (v, omega).
+    """
+    if not contacts:
+        return v, omega
+    k = [kick_per_unit_speed(r, I_inv) for r in contacts]
+    total = np.zeros(len(contacts))  # running total kick at each corner
+
+    # For SOLVER_ITERATIONS rounds, for each corner i:
+    #   1. its current up/down speed
+    #   2. the correction that would make that speed 0
+    #   3. clamp the running total at 0
+    #   4. apply only the change the clamp allowed
+    for _ in range(SOLVER_ITERATIONS):
+        for i in range(len(contacts)):
+            corner_v = np.dot(corner_velocity(v, omega, contacts[i]), UP)
+            kick_needed = -corner_v * k[i]
+            kick_applied = kick_needed
+            if total[i] + kick_needed < 0:
+                kick_applied = -total[i]
+            v, omega = apply_kick(v, omega, contacts[i], kick_applied, I_inv)
+            total[i] += kick_applied
+
+    return v, omega
+
 
 def dice_steps(num_steps, num_dice):
     start_pos = np.array([2*np.random.random()-1,2*np.random.random()-1,0.8,
@@ -94,59 +150,30 @@ def dice_steps(num_steps, num_dice):
     start_q = quat_mul(quat_from_axis_angle([0,0,1], start_theta),
                        quat_from_axis_angle([1,0,0], start_phi))
     start_L = np.array([0.05*np.random.random()-0.1,0.02*np.random.random()-0.01,0]) # x, y, z
-    force = np.array([0,0,-DICE_MASS*9.8])
-    torque = np.array([0,0,0])
     state = (start_pos, start_q, start_L) # orientation is a unit quaternion
-
-    def dydt(state, force, torque):
-        dxdt = np.array([
-            state[0][3]/DICE_MASS, state[0][4]/DICE_MASS, state[0][5]/DICE_MASS,
-            force[0], force[1], force[2]
-        ])
-        dLdt = torque
-        return (dxdt, dLdt)
 
     steps = [state]
     for _ in range(num_steps-1):
-        rot = quat_to_matrix(state[1])
-        I = rot @ I_body @ rot.T
-        omega = np.linalg.solve(I, state[2])
-        deriv = dydt(state, force, torque)
-        new_state = [
-            state[0] + deriv[0]*DT,
-            integrate_orientation(state[1], omega, DT),
-            state[2] + deriv[1]*DT
-        ]
-        x0 = state[0][:3]
-        coords = dice_coordinates(x0, rot)
+        pos_mom, q, L = state
+        x = pos_mom[:3]
+        v = pos_mom[3:] / DICE_MASS
+        R = quat_to_matrix(q)
+        I_inv = R @ I_body_inv @ R.T
+        omega = I_inv @ L
 
-        contact_points = 0
-        under_floor = 0
-        linear_impulse = 0
-        lowest_point = -1
-        for i in range(len(coords)):
-            point = coords[i]
-            if point[2] < COLLISION_EPS:
-                v_rel = state[0][5]/DICE_MASS + np.cross(omega, point - x0)[2]
-                if v_rel < 0:
-                    contact_points += 1
-                    if -point[2] > under_floor:
-                        under_floor = -point[2]
-                        lowest_point = i
-                        point_impulse = -(1.0+BOUNCE)*v_rel/(1.0/DICE_MASS + np.cross(
-                            np.linalg.inv(I) @ np.cross(point-x0, np.array([0,0,1]).T),
-                            point - x0
-                        ))[2]
-                        linear_impulse = max(linear_impulse, point_impulse)
-        if contact_points > 0:
-            new_state[0][2] += under_floor
-            if under_floor > COLLISION_EPS:
-                contact = coords[lowest_point] - x0
-                angular_impulse = np.cross(contact, np.array([0,0,linear_impulse]))
-                new_state[0][5] += linear_impulse
-                new_state[2] += angular_impulse
+        # 1. Gravity changes the velocity.
+        v = v + GRAVITY * DT
 
-        steps.append(new_state)
-        state = new_state
-    
+        # 2. Contacts fix the velocity so no touching corner moves into the floor.
+        contacts = [c - x for c in dice_coordinates(x, R) if c[2] <= 0]
+        v, omega = solve_contacts(v, omega, contacts, I_inv)
+
+        # 3. Move using the corrected velocity.
+        x = x + v * DT
+        q = integrate_orientation(q, omega, DT)
+
+        L = np.linalg.solve(I_inv, omega)  # back to angular momentum for storage
+        state = (np.concatenate([x, DICE_MASS * v]), q, L)
+        steps.append(state)
+
     return steps
