@@ -13,6 +13,11 @@ DICE_MASS = 0.1
 DT = 0.01
 BOUNCE = 0.0  # not used by the new solver yet
 SOLVER_ITERATIONS = 10  # rounds of one-corner-at-a-time kicks per step
+
+# Pushing corners back out of the floor (gentle push / Baumgarte):
+BAUMGARTE = 0.7  # fraction of the depth to fix per step (0 = never fix, 1 = all at once)
+SLOP = 2e-4       # depth in meters we tolerate without pushing at all
+
 GRAVITY = np.array([0, 0, -9.8])
 UP = np.array([0, 0, 1.0])  # floor normal
 
@@ -111,12 +116,13 @@ def kick_per_unit_speed(r, I_inv):
     speed_change_per_kick = (1/DICE_MASS + np.cross(I_inv @ np.cross(r, UP), r) @ UP)
     return 1 / speed_change_per_kick
 
-def solve_contacts(v, omega, contacts, I_inv):
+def solve_contacts(v, omega, contacts, depths, I_inv):
     """
     Choose upward kicks at the touching corners so that afterwards no corner
     moves down into the floor, and no corner's total kick is negative (no pulling).
 
     contacts: list of r vectors (center → touching corner)
+    depths:   how far below the floor each corner is (>= 0, meters)
     Returns the corrected (v, omega).
     """
     if not contacts:
@@ -126,13 +132,14 @@ def solve_contacts(v, omega, contacts, I_inv):
 
     # For SOLVER_ITERATIONS rounds, for each corner i:
     #   1. its current up/down speed
-    #   2. the correction that would make that speed 0
+    #   2. the correction to get up from under the floor
     #   3. clamp the running total at 0
     #   4. apply only the change the clamp allowed
     for _ in range(SOLVER_ITERATIONS):
         for i in range(len(contacts)):
             corner_v = np.dot(corner_velocity(v, omega, contacts[i]), UP)
-            kick_needed = -corner_v * k[i]
+            target_speed = BAUMGARTE * np.maximum(0, depths[i] - SLOP) / DT
+            kick_needed = (-corner_v + target_speed) * k[i]
             kick_applied = kick_needed
             if total[i] + kick_needed < 0:
                 kick_applied = -total[i]
@@ -165,8 +172,10 @@ def dice_steps(num_steps, num_dice):
         v = v + GRAVITY * DT
 
         # 2. Contacts fix the velocity so no touching corner moves into the floor.
-        contacts = [c - x for c in dice_coordinates(x, R) if c[2] <= 0]
-        v, omega = solve_contacts(v, omega, contacts, I_inv)
+        touching = [c for c in dice_coordinates(x, R) if c[2] <= 0]
+        contacts = [c - x for c in touching]
+        depths = [-c[2] for c in touching]
+        v, omega = solve_contacts(v, omega, contacts, depths, I_inv)
 
         # 3. Move using the corrected velocity.
         x = x + v * DT
