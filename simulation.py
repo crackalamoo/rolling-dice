@@ -11,8 +11,11 @@ import numpy as np
 DICE_SIZE = 0.5
 DICE_MASS = 0.1
 DT = 0.01
-BOUNCE = 0.0  # not used by the new solver yet
 SOLVER_ITERATIONS = 10  # rounds of one-corner-at-a-time kicks per step
+
+# Bounce (coefficient of restitution)
+BOUNCE = 0.5            # 0 = no bounce, 1 = perfectly elastic; real dice ~0.3-0.5
+BOUNCE_THRESHOLD = 0.3  # m/s; impacts slower than this don't bounce (keeps resting dice still)
 
 # Pushing corners back out of the floor (gentle push / Baumgarte):
 BAUMGARTE = 0.7  # fraction of the depth to fix per step (0 = never fix, 1 = all at once)
@@ -137,6 +140,14 @@ def solve_contacts(v, omega, contacts, depths, I_inv):
     k_side = [[kick_per_unit_speed(r, I_inv, t) for t in TANGENTS] for r in contacts]
     friction_total = np.zeros((len(contacts), 2))  # running 2D friction kick at each corner
 
+    # Bounce: each corner's target speed from bouncing, decided ONCE from its
+    # incoming speed before any kicks are applied.
+    bounce_speed = np.zeros(len(contacts))  # m/s, upward, >= 0
+    for i in range(len(contacts)):
+        corner_v = corner_velocity(v, omega, contacts[i])
+        incoming_speed = -np.dot(corner_v, UP)
+        bounce_speed[i] = BOUNCE * incoming_speed if incoming_speed > BOUNCE_THRESHOLD else 0
+
     # For SOLVER_ITERATIONS rounds, for each corner i:
     #   1. its current up/down speed
     #   2. the correction to get up from under the floor
@@ -165,7 +176,8 @@ def solve_contacts(v, omega, contacts, depths, I_inv):
             # --- normal: stop corner i moving into the floor ---
             corner_v = corner_velocity(v, omega, contacts[i])
             corner_v_up = np.dot(corner_v, UP)
-            target_speed = BAUMGARTE * np.maximum(0, depths[i] - SLOP) / DT
+            push_out_speed = BAUMGARTE * np.maximum(0, depths[i] - SLOP) / DT
+            target_speed = np.maximum(push_out_speed, bounce_speed[i])
             kick_needed = (-corner_v_up + target_speed) * k[i]
             kick_applied = kick_needed
             if total[i] + kick_needed < 0:
