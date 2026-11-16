@@ -18,8 +18,12 @@ SOLVER_ITERATIONS = 10  # rounds of one-corner-at-a-time kicks per step
 BAUMGARTE = 0.7  # fraction of the depth to fix per step (0 = never fix, 1 = all at once)
 SLOP = 2e-4       # depth in meters we tolerate without pushing at all
 
+# Friction kick at a corner is limited to FRICTION × its upward kick.
+FRICTION = 0.5
+
 GRAVITY = np.array([0, 0, -9.8])
 UP = np.array([0, 0, 1.0])  # floor normal
+TANGENTS = [np.array([1.0, 0, 0]), np.array([0, 1.0, 0])]  # the two sideways directions along the floor
 
 I_body = DICE_MASS/12*np.array([
     [2,0,0],
@@ -97,23 +101,24 @@ def dice_coordinates(x_com, rot):
 # ---------------------------------------------------------------------------
 
 def corner_velocity(v, omega, r):
-    """Velocity of the corner at offset r. Only [2] (up/down) matters for now."""
+    """Velocity of the corner at offset r (center motion + spin)."""
     return v + np.cross(omega, r)
 
-def apply_kick(v, omega, r, kick, I_inv):
+def apply_kick(v, omega, r, kick, I_inv, direction=UP):
     """
-    Apply an upward kick of size `kick` at corner r.
-    Lifts the center (v) and tilts the die (omega). Returns the new (v, omega).
+    Apply a kick of size `kick` at corner r, along `direction` (default: up).
+    Moves the center (v) and spins the die (omega). Returns the new (v, omega).
     """
-    J = kick * UP
+    J = kick * direction
     return v + J / DICE_MASS, omega + I_inv @ np.cross(r, J)
 
-def kick_per_unit_speed(r, I_inv):
+def kick_per_unit_speed(r, I_inv, direction=UP):
     """
-    How big a kick at corner r has to be to change that corner's upward speed
-    by exactly 1 m/s, counting both the lift and the tilt it causes.
+    How big a kick at corner r along `direction` has to be to change that
+    corner's speed along `direction` by exactly 1 m/s, counting both the
+    push on the center and the spin it causes.
     """
-    speed_change_per_kick = (1/DICE_MASS + np.cross(I_inv @ np.cross(r, UP), r) @ UP)
+    speed_change_per_kick = (1/DICE_MASS + np.cross(I_inv @ np.cross(r, direction), r) @ direction)
     return 1 / speed_change_per_kick
 
 def solve_contacts(v, omega, contacts, depths, I_inv):
@@ -129,6 +134,8 @@ def solve_contacts(v, omega, contacts, depths, I_inv):
         return v, omega
     k = [kick_per_unit_speed(r, I_inv) for r in contacts]
     total = np.zeros(len(contacts))  # running total kick at each corner
+    k_side = [[kick_per_unit_speed(r, I_inv, t) for t in TANGENTS] for r in contacts]
+    friction_total = np.zeros((len(contacts), 2))  # running 2D friction kick at each corner
 
     # For SOLVER_ITERATIONS rounds, for each corner i:
     #   1. its current up/down speed
@@ -137,9 +144,29 @@ def solve_contacts(v, omega, contacts, depths, I_inv):
     #   4. apply only the change the clamp allowed
     for _ in range(SOLVER_ITERATIONS):
         for i in range(len(contacts)):
-            corner_v = np.dot(corner_velocity(v, omega, contacts[i]), UP)
+            # --- friction: stop corner i slipping sideways ---
+            #   1. the corner's sideways velocity as a 2D vector (one number per TANGENTS direction)
+            #   2. the 2D kick that would make it zero
+            #   3. new running total = old total + that kick, then if its LENGTH is more
+            #      than FRICTION * total[i], scale it down to exactly that length
+            #   4. apply only the change, one kick per direction and store the new
+            #      running total in friction_total[i]
+            corner_v = corner_velocity(v, omega, contacts[i])
+            corner_v_side = np.array([np.dot(corner_v, tangent) for tangent in TANGENTS])
+            kick_needed = -corner_v_side * np.array(k_side[i])
+            new_total = friction_total[i] + kick_needed
+            if np.linalg.norm(new_total) > FRICTION * total[i]:
+                new_total *= FRICTION * total[i] / np.linalg.norm(new_total)
+            kick_applied = new_total - friction_total[i]
+            for a in range(len(TANGENTS)):
+                v, omega = apply_kick(v, omega, contacts[i], kick_applied[a], I_inv, direction=TANGENTS[a])
+                friction_total[i][a] += kick_applied[a]
+
+            # --- normal: stop corner i moving into the floor ---
+            corner_v = corner_velocity(v, omega, contacts[i])
+            corner_v_up = np.dot(corner_v, UP)
             target_speed = BAUMGARTE * np.maximum(0, depths[i] - SLOP) / DT
-            kick_needed = (-corner_v + target_speed) * k[i]
+            kick_needed = (-corner_v_up + target_speed) * k[i]
             kick_applied = kick_needed
             if total[i] + kick_needed < 0:
                 kick_applied = -total[i]
