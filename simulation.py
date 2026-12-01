@@ -178,6 +178,39 @@ def find_overlap(x_a, R_a, x_b, R_b):
         smallest_overlap_v *= -1
     return (smallest_overlap_v, smallest_overlap)
 
+def closest_face(R, direction):
+    """
+    Find which of a die's 6 faces points most directly along `direction`.
+
+    Returns (axis, sign): the face's outward direction is sign * R[:, axis],
+    where axis is 0, 1 or 2 and sign is +1 or -1.
+    """
+    best = None
+    best_dot = None
+    for axis in range(3):
+        for sign in (1, -1):
+            face = R[:, axis] * sign
+            dot = np.dot(face, direction)
+            if best_dot is None or dot > best_dot:
+                best = (axis, sign)
+                best_dot = dot
+    return best
+
+def face_corners(x, R, axis, sign):
+    """
+    The 4 corners of one face of a die, in order around the face.
+    """
+    half = DICE_SIZE / 2.0
+    face = x + half * R[:, axis] * sign
+    u = R[:, (axis + 1) % 3]
+    v = R[:, (axis + 2) % 3]
+    return [
+        face + half * u + half * v,
+        face - half * u + half * v,
+        face - half * u - half * v,
+        face + half * u - half * v,
+    ]
+
 def clip_polygon(points, side_normal, side_max):
     clipped = []
     for i in range(len(points)):
