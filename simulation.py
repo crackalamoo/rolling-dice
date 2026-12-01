@@ -6,6 +6,8 @@ Based on [An Introduction to Physically Based Modeling](http://www.cs.cmu.edu/~b
 by David Baraff, Carnegie Mellon University
 """
 
+from dataclasses import dataclass
+
 import numpy as np
 
 DICE_SIZE = 0.5
@@ -123,17 +125,19 @@ def separating_directions(R_a, R_b):
     edge_b = [R_b @ v for v in edge_directions]
 
     directions = face_a + face_b
+    sources = [("face_a", None, None)] * 3 + [("face_b", None, None)] * 3
 
-    for a in edge_a:
-        for b in edge_b:
+    for axis_a, a in enumerate(edge_a):
+        for axis_b, b in enumerate(edge_b):
             cross = np.cross(a, b)
             cross_norm = np.linalg.norm(cross)
             if cross_norm < PARALLEL_EPS:
                 continue
             cross /= cross_norm
             directions.append(cross)
+            sources.append(("edge", axis_a, axis_b))
 
-    return directions
+    return directions, sources
 
 def shadow_overlap(corners_a, corners_b, direction):
     """
@@ -161,22 +165,26 @@ def find_overlap(x_a, R_a, x_b, R_b):
     """
     Check whether two dice overlap, given their centers and rotation matrices.
 
-    Returns None if they're separate. Otherwise returns (normal, depth):
+    Returns None if they're separate. Otherwise returns (normal, depth, source):
       normal: unit vector along the smallest overlap, pointing from A toward B
       depth:  that smallest overlap, in meters
+      source: tuple of ("face_a"/"face_b"/"edge", edge A index, edge B index).
+              Edge indices are None for faces.
     """
     corners_a = dice_coordinates(x_a, R_a)
     corners_b = dice_coordinates(x_b, R_b)
-    separating = separating_directions(R_a, R_b)
+    separating, separating_sources = separating_directions(R_a, R_b)
     overlaps = [shadow_overlap(corners_a, corners_b, v) for v in separating]
     smallest_overlap = np.min(overlaps)
     if smallest_overlap < 0:
         return None
-    smallest_overlap_v = separating[np.argmin(overlaps)]
+    smallest_overlap_i = np.argmin(overlaps)
+    smallest_overlap_v = separating[smallest_overlap_i]
     overlap_proj = np.dot(smallest_overlap_v, x_b - x_a)
+    overlap_type = separating_sources[smallest_overlap_i]
     if overlap_proj < 0:
         smallest_overlap_v *= -1
-    return (smallest_overlap_v, smallest_overlap)
+    return (smallest_overlap_v, smallest_overlap, overlap_type)
 
 def closest_face(R, direction):
     """
@@ -268,6 +276,79 @@ def edge_middle(x, R, axis, direction):
         res = res + half * along_i * edge_v
 
     return res
+
+def point_between_lines(point_a, dir_a, point_b, dir_b):
+    """
+    Find the closest points on two lines, and return the point halfway
+    between them.
+    """
+    gap = point_b - point_a
+    dot_ab = np.dot(dir_a, dir_b)
+    slide_a, slide_b = np.linalg.solve(
+        [[1, -dot_ab], [dot_ab, -1]],
+        [np.dot(gap, dir_a), np.dot(gap, dir_b)])
+    closest_a = point_a + slide_a * dir_a
+    closest_b = point_b + slide_b * dir_b
+    return (closest_a + closest_b) / 2
+
+def dice_contacts(x_a, R_a, x_b, R_b):
+    """
+    Find every contact point between two dice.
+
+    Returns (normal, contacts):
+      normal:   unit vector pointing from A toward B (None if they're separate)
+      contacts: list of (point, depth) (empty if they're separate)
+    """
+    overlap = find_overlap(x_a, R_a, x_b, R_b)
+    if overlap is None:
+        return None, []
+    normal, depth, (kind, axis_a, axis_b) = overlap
+    if kind == "face_a":
+        return normal, face_contacts(x_a, R_a, x_b, R_b, normal)
+    elif kind == "face_b":
+        return normal, face_contacts(x_b, R_b, x_a, R_a, -normal)
+    elif kind == "edge":
+        edge_a = edge_middle(x_a, R_a, axis_a, normal)
+        edge_b = edge_middle(x_b, R_b, axis_b, -normal)
+        middle = point_between_lines(edge_a, R_a[:, axis_a], edge_b, R_b[:, axis_b])
+        return normal, [(middle, depth)]
+    raise ValueError
+
+
+@dataclass(eq=False)
+class Contact:
+    """One point where a die touches the floor or another die."""
+    a: int | None       # index of die A, or None if A is the floor
+    b: int              # index of die B
+    point: np.ndarray   # where they touch, in world coordinates
+    normal: np.ndarray  # unit vector pointing from A toward B
+    depth: float        # how far they overlap, in meters (>= 0)
+
+def find_contacts(xs, Rs):
+    """
+    Find every contact: dice touching the floor, and dice touching each other.
+
+    xs, Rs: lists of every die's center and rotation matrix
+    Returns a list of Contacts.
+    """
+    contacts = []
+    for i in range(len(xs)):
+        for j in range(i+1, len(xs)):
+            normal, pair_contacts = dice_contacts(xs[i], Rs[i], xs[j], Rs[j])
+            for contact in pair_contacts:
+                point, depth = contact
+                contacts.append(Contact(
+                    i, j, point, normal, depth
+                ))
+
+        corners = dice_coordinates(xs[i], Rs[i])
+        for corner in corners:
+            if corner[2] <= 0:
+                contacts.append(Contact(
+                    None, i, corner, UP, -corner[2]
+                ))
+
+    return contacts
 
 
 # ---------------------------------------------------------------------------
