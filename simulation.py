@@ -13,6 +13,7 @@ import numpy as np
 DICE_SIZE = 0.5
 DICE_MASS = 0.1
 DT = 0.01
+MAX_START_TRIES = 100  # random starts to try for each die before giving up
 SOLVER_ITERATIONS = 10  # rounds of one-corner-at-a-time kicks per step
 
 # Bounce (coefficient of restitution)
@@ -28,7 +29,6 @@ FRICTION = 0.5
 
 GRAVITY = np.array([0, 0, -9.8])
 UP = np.array([0, 0, 1.0])  # floor normal
-TANGENTS = [np.array([1.0, 0, 0]), np.array([0, 1.0, 0])]  # the two sideways directions along the floor
 
 # Collisions between dice
 PARALLEL_EPS = 1e-6  # vectors below this length are skipped in collision detection
@@ -372,77 +372,118 @@ def apply_kick(v, omega, r, kick, I_inv, direction=UP):
     J = kick * direction
     return v + J / DICE_MASS, omega + I_inv @ np.cross(r, J)
 
-def kick_per_unit_speed(r, I_inv, direction=UP):
+def relative_velocity(contact, xs, vs, omegas):
     """
-    How big a kick at corner r along `direction` has to be to change that
-    corner's speed along `direction` by exactly 1 m/s, counting both the
-    push on the center and the spin it causes.
+    How B is moving compared with A at the contact point.
+    If A is the floor, its velocity is 0.
     """
-    speed_change_per_kick = (1/DICE_MASS + np.cross(I_inv @ np.cross(r, direction), r) @ direction)
-    return 1 / speed_change_per_kick
+    i_b = contact.b
+    v_b = corner_velocity(vs[i_b], omegas[i_b], contact.point - xs[i_b])
+    if contact.a is not None:
+        i_a = contact.a
+        v = v_b - corner_velocity(vs[i_a], omegas[i_a], contact.point - xs[i_a])
+    else:
+        v = v_b
+    return v
 
-def solve_contacts(v, omega, contacts, depths, I_inv):
+def apply_contact_kick(contact, kick, direction, xs, vs, omegas, I_invs):
     """
-    Choose upward kicks at the touching corners so that afterwards no corner
-    moves down into the floor, and no corner's total kick is negative (no pulling).
-
-    contacts: list of r vectors (center → touching corner)
-    depths:   how far below the floor each corner is (>= 0, meters)
-    Returns the corrected (v, omega).
+    Kick both dice at a contact: B gets `kick` along `direction`, and A gets
+    the opposite. If A is the floor, only B is kicked.
     """
-    if not contacts:
-        return v, omega
-    k = [kick_per_unit_speed(r, I_inv) for r in contacts]
-    total = np.zeros(len(contacts))  # running total kick at each corner
-    k_side = [[kick_per_unit_speed(r, I_inv, t) for t in TANGENTS] for r in contacts]
-    friction_total = np.zeros((len(contacts), 2))  # running 2D friction kick at each corner
+    r_b = contact.point - xs[contact.b]
+    vs[contact.b], omegas[contact.b] = apply_kick(vs[contact.b], omegas[contact.b], r_b, kick, I_invs[contact.b], direction)
+    if contact.a is not None:
+        r_a = contact.point - xs[contact.a]
+        vs[contact.a], omegas[contact.a] = apply_kick(vs[contact.a], omegas[contact.a], r_a, -kick, I_invs[contact.a], direction)
 
-    # Bounce: each corner's target speed from bouncing, decided ONCE from its
+def contact_kick_per_unit_speed(contact, direction, xs, I_invs):
+    """
+    How big a kick at a contact along `direction` has to be to change the
+    relative speed along `direction` by exactly 1 m/s. Both dice's speeds
+    change, unless A is the floor, which never moves.
+    """
+    r_b = contact.point - xs[contact.b]
+    I_inv_b = I_invs[contact.b]
+    b_speed_change_per_kick = (1/DICE_MASS + np.cross(I_inv_b @ np.cross(r_b, direction), r_b) @ direction)
+    if contact.a is not None:
+        r_a = contact.point - xs[contact.a]
+        I_inv_a = I_invs[contact.a]
+        a_speed_change_per_kick = (1/DICE_MASS + np.cross(I_inv_a @ np.cross(r_a, direction), r_a) @ direction)
+        return 1 / (a_speed_change_per_kick + b_speed_change_per_kick)
+    return 1 / b_speed_change_per_kick
+
+def tangent_directions(normal):
+    """
+    Two unit vectors perpendicular to `normal` and to each other
+    """
+    helper = np.array([1,0,0])
+    if normal[0] > 0.9 or normal[0] < -0.9:
+        helper = np.array([0,1,0])
+    t1 = np.cross(normal, helper)
+    t1 /= np.linalg.norm(t1)
+    t2 = np.cross(normal, t1)
+    return t1, t2
+
+def solve_contacts(contacts, xs, vs, omegas, I_invs):
+    """
+    Choose kicks at all the contacts together (floor and die-die), so that
+    afterwards nothing moves further into anything else, and no contact's
+    total kick along its normal is negative (no pulling).
+
+    contacts: list of Contacts
+    xs, vs, omegas, I_invs: lists with one entry per die
+    Updates the entries of vs and omegas. Returns nothing.
+    """
+    k = [contact_kick_per_unit_speed(c, c.normal, xs, I_invs) for c in contacts]
+    total = np.zeros(len(contacts))  # running total kick along each contact's normal
+    tangents = [tangent_directions(c.normal) for c in contacts]
+    k_side = [[contact_kick_per_unit_speed(c, t, xs, I_invs) for t in ts]
+              for c, ts in zip(contacts, tangents)]
+    friction_total = np.zeros((len(contacts), 2))  # running 2D friction kick at each contact
+
+    # Bounce: each contact's target speed from bouncing, decided ONCE from its
     # incoming speed before any kicks are applied.
-    bounce_speed = np.zeros(len(contacts))  # m/s, upward, >= 0
-    for i in range(len(contacts)):
-        corner_v = corner_velocity(v, omega, contacts[i])
-        incoming_speed = -np.dot(corner_v, UP)
+    bounce_speed = np.zeros(len(contacts))  # m/s, along the normal, >= 0
+    for i, c in enumerate(contacts):
+        incoming_speed = -np.dot(relative_velocity(c, xs, vs, omegas), c.normal)
         bounce_speed[i] = BOUNCE * incoming_speed if incoming_speed > BOUNCE_THRESHOLD else 0
 
-    # For SOLVER_ITERATIONS rounds, for each corner i:
-    #   1. its current up/down speed
-    #   2. the correction to get up from under the floor
+    # For SOLVER_ITERATIONS rounds, for each contact i, do friction and then:
+    #   1. its current speed along the normal
+    #   2. the correction to reach the target speed (push-out or bounce)
     #   3. clamp the running total at 0
     #   4. apply only the change the clamp allowed
     for _ in range(SOLVER_ITERATIONS):
-        for i in range(len(contacts)):
-            # --- friction: stop corner i slipping sideways ---
-            #   1. the corner's sideways velocity as a 2D vector (one number per TANGENTS direction)
+        for i, c in enumerate(contacts):
+            # --- friction: stop contact i slipping sideways ---
+            #   1. the sideways velocity as a 2D vector (one number per tangent direction)
             #   2. the 2D kick that would make it zero
             #   3. new running total = old total + that kick, then if its LENGTH is more
             #      than FRICTION * total[i], scale it down to exactly that length
             #   4. apply only the change, one kick per direction and store the new
             #      running total in friction_total[i]
-            corner_v = corner_velocity(v, omega, contacts[i])
-            corner_v_side = np.array([np.dot(corner_v, tangent) for tangent in TANGENTS])
-            kick_needed = -corner_v_side * np.array(k_side[i])
+            rel_v = relative_velocity(c, xs, vs, omegas)
+            rel_v_side = np.array([np.dot(rel_v, tangent) for tangent in tangents[i]])
+            kick_needed = -rel_v_side * np.array(k_side[i])
             new_total = friction_total[i] + kick_needed
             if np.linalg.norm(new_total) > FRICTION * total[i]:
                 new_total *= FRICTION * total[i] / np.linalg.norm(new_total)
             kick_applied = new_total - friction_total[i]
-            for a in range(len(TANGENTS)):
-                v, omega = apply_kick(v, omega, contacts[i], kick_applied[a], I_inv, direction=TANGENTS[a])
-                friction_total[i][a] += kick_applied[a]
+            for side, tangent in enumerate(tangents[i]):
+                apply_contact_kick(c, kick_applied[side], tangent, xs, vs, omegas, I_invs)
+                friction_total[i][side] += kick_applied[side]
 
-            # --- normal: stop corner i moving into the floor ---
-            corner_v = corner_velocity(v, omega, contacts[i])
-            corner_v_up = np.dot(corner_v, UP)
-            push_out_speed = BAUMGARTE * np.maximum(0, depths[i] - SLOP) / DT
+            # --- normal: stop contact i moving further in ---
+            rel_v_normal = np.dot(relative_velocity(c, xs, vs, omegas), c.normal)
+            push_out_speed = BAUMGARTE * np.maximum(0, c.depth - SLOP) / DT
             target_speed = np.maximum(push_out_speed, bounce_speed[i])
-            kick_needed = (-corner_v_up + target_speed) * k[i]
+            kick_needed = (-rel_v_normal + target_speed) * k[i]
             kick_applied = kick_needed
             if total[i] + kick_needed < 0:
                 kick_applied = -total[i]
-            v, omega = apply_kick(v, omega, contacts[i], kick_applied, I_inv)
+            apply_contact_kick(c, kick_applied, c.normal, xs, vs, omegas, I_invs)
             total[i] += kick_applied
-
-    return v, omega
 
 
 def random_start_state():
@@ -459,41 +500,64 @@ def random_start_state():
     return (start_pos, start_q, start_L) # orientation is a unit quaternion
 
 
-def step_die(state):
-    """Advance one die by DT. Dice don't interact yet (no die-die collisions)."""
-    pos_mom, q, L = state
-    x = pos_mom[:3]
-    v = pos_mom[3:] / DICE_MASS
-    R = quat_to_matrix(q)
-    I_inv = R @ I_body_inv @ R.T
-    omega = I_inv @ L
+def random_start_states(num_dice):
+    """
+    Random tosses for all the dice, with no two dice overlapping.
 
-    # 1. Gravity changes the velocity.
-    v = v + GRAVITY * DT
+    Tries up to MAX_START_TRIES random starts for each die, and raises a
+    ValueError if none of them fit.
+    Returns a list of states.
+    """
+    states = []
+    for _ in range(num_dice):
+        for _ in range(MAX_START_TRIES):
+            state = random_start_state()
+            x, R = state[0][:3], quat_to_matrix(state[1])
+            if all(find_overlap(other[0][:3], quat_to_matrix(other[1]), x, R) is None
+                   for other in states):
+                states.append(state)
+                break
+        else:  # no break: none of the tries fit
+            raise ValueError(
+                f"couldn't fit {num_dice} dice without overlapping: placed {len(states)}, "
+                f"then {MAX_START_TRIES} random starts in a row overlapped. "
+                "Use fewer dice or a bigger start area.")
+    return states
 
-    # 2. Contacts fix the velocity so no touching corner moves into the floor.
-    touching = [c for c in dice_coordinates(x, R) if c[2] <= 0]
-    contacts = [c - x for c in touching]
-    depths = [-c[2] for c in touching]
-    v, omega = solve_contacts(v, omega, contacts, depths, I_inv)
 
-    # 3. Move using the corrected velocity.
-    x = x + v * DT
-    q = integrate_orientation(q, omega, DT)
+def step_dice(states):
+    """Advance all the dice together by DT. Returns their new states."""
+    xs = [pos_mom[:3] for pos_mom, _, _ in states]
+    Rs = [quat_to_matrix(q) for _, q, _ in states]
+    I_invs = [R @ I_body_inv @ R.T for R in Rs]
+    omegas = [I_inv @ L for I_inv, (_, _, L) in zip(I_invs, states)]
 
-    L = np.linalg.solve(I_inv, omega)  # back to angular momentum for storage
-    return (np.concatenate([x, DICE_MASS * v]), q, L)
+    # 1. Gravity changes the velocities.
+    vs = [pos_mom[3:] / DICE_MASS + GRAVITY * DT for pos_mom, _, _ in states]
+
+    # 2. Contacts fix the velocities so nothing moves further into anything else.
+    contacts = find_contacts(xs, Rs)
+    solve_contacts(contacts, xs, vs, omegas, I_invs)
+
+    # 3. Move using the corrected velocities.
+    new_states = []
+    for x, v, omega, I_inv, (_, q, _) in zip(xs, vs, omegas, I_invs, states):
+        x = x + v * DT
+        q = integrate_orientation(q, omega, DT)
+        L = np.linalg.solve(I_inv, omega)  # back to angular momentum for storage
+        new_states.append((np.concatenate([x, DICE_MASS * v]), q, L))
+    return new_states
 
 
 def dice_steps(num_steps, num_dice):
     """
     Simulate num_dice dice for num_steps steps.
     Returns steps[step][die] = (pos_mom, q, L): all dice advance together each
-    step, so later die-die collisions can see every die at the same moment.
+    step, so die-die collisions see every die at the same moment.
     """
-    states = [random_start_state() for _ in range(num_dice)]
+    states = random_start_states(num_dice)
     steps = [states]
     for _ in range(num_steps-1):
-        states = [step_die(state) for state in states]
+        states = step_dice(states)
         steps.append(states)
     return steps
