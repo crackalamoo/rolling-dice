@@ -28,6 +28,9 @@ GRAVITY = np.array([0, 0, -9.8])
 UP = np.array([0, 0, 1.0])  # floor normal
 TANGENTS = [np.array([1.0, 0, 0]), np.array([0, 1.0, 0])]  # the two sideways directions along the floor
 
+# Collisions between dice
+PARALLEL_EPS = 1e-6  # vectors below this length are skipped in collision detection
+
 I_body = DICE_MASS/12 * DICE_SIZE**2 *np.array([
     [2,0,0],
     [0,2,0],
@@ -92,6 +95,106 @@ def dice_coordinates(x_com, rot):
         coords.append(x_com + rot @ point.T)
     coords = np.array(coords)
     return coords
+
+
+# ---------------------------------------------------------------------------
+# Die-die overlap, using the separating axis theorem: two dice are separate
+# exactly when their shadows have a gap along at least one test direction.
+# ---------------------------------------------------------------------------
+
+def separating_directions(R_a, R_b):
+    """
+    List the directions to test for a gap between two dice with rotation
+    matrices R_a and R_b.
+    """
+    face_directions = [
+        (1,0,0),
+        (0,1,0),
+        (0,0,1)
+    ] # opposite faces are redundant
+    edge_directions = [
+        (1,0,0),
+        (0,1,0),
+        (0,0,1)
+    ]
+    face_a = [R_a @ v for v in face_directions]
+    edge_a = [R_a @ v for v in edge_directions]
+    face_b = [R_b @ v for v in face_directions]
+    edge_b = [R_b @ v for v in edge_directions]
+
+    directions = face_a + face_b
+
+    for a in edge_a:
+        for b in edge_b:
+            cross = np.cross(a, b)
+            cross_norm = np.linalg.norm(cross)
+            if cross_norm < PARALLEL_EPS:
+                continue
+            cross /= cross_norm
+            directions.append(cross)
+
+    return directions
+
+def shadow_overlap(corners_a, corners_b, direction):
+    """
+    How far (in meters) die B would have to move along `direction`, either
+    way, until the two dice's shadows only just touch. Negative means there
+    is already a gap of that size.
+
+    corners_a, corners_b: (8, 3) arrays of corner positions, one per row
+    direction: unit vector to project onto
+    """
+    a_proj = np.dot(corners_a, direction)
+    b_proj = np.dot(corners_b, direction)
+
+    min_a = np.min(a_proj)
+    max_a = np.max(a_proj)
+    min_b = np.min(b_proj)
+    max_b = np.max(b_proj)
+
+    right = max_a - min_b
+    left = max_b - min_a
+    overlap = np.minimum(right, left)
+    return overlap
+
+def find_overlap(x_a, R_a, x_b, R_b):
+    """
+    Check whether two dice overlap, given their centers and rotation matrices.
+
+    Returns None if they're separate. Otherwise returns (normal, depth):
+      normal: unit vector along the smallest overlap, pointing from A toward B
+      depth:  that smallest overlap, in meters
+    """
+    corners_a = dice_coordinates(x_a, R_a)
+    corners_b = dice_coordinates(x_b, R_b)
+    separating = separating_directions(R_a, R_b)
+    overlaps = [shadow_overlap(corners_a, corners_b, v) for v in separating]
+    smallest_overlap = np.min(overlaps)
+    if smallest_overlap < 0:
+        return None
+    smallest_overlap_v = separating[np.argmin(overlaps)]
+    overlap_proj = np.dot(smallest_overlap_v, x_b - x_a)
+    if overlap_proj < 0:
+        smallest_overlap_v *= -1
+    return (smallest_overlap_v, smallest_overlap)
+
+def clip_polygon(points, side_normal, side_max):
+    clipped = []
+    for i in range(len(points)):
+        start = points[i]
+        end = points[(i + 1) % len(points)]  # the last corner connects back to the first
+        start_pos = np.dot(start, side_normal)
+        end_pos = np.dot(end, side_normal)
+        start_inside = start_pos <= side_max
+        end_inside = end_pos <= side_max
+        if start_inside != end_inside:
+            fraction_cut = (side_max - start_pos) / (end_pos - start_pos)
+            cut_point = start + fraction_cut * (end - start)
+            clipped.append(cut_point)
+        if end_inside:
+            clipped.append(end)
+
+    return clipped
 
 
 # ---------------------------------------------------------------------------
