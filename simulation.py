@@ -255,6 +255,20 @@ def face_contacts(x_ref, R_ref, x_other, R_other, ref_normal):
 
     return contacts
 
+def edge_middle(x, R, axis, direction):
+    """
+    Of the 4 edges of a die that run along R[:, axis], find the one farthest
+    along `direction`, and return the point in the middle of it.
+    """
+    res = x
+    half = DICE_SIZE / 2.0
+    for i in [(axis + 1) % 3, (axis + 2) % 3]:
+        edge_v = R[:, i]
+        along_i = 1 if np.dot(edge_v, direction) >= 0 else -1
+        res = res + half * along_i * edge_v
+
+    return res
+
 
 # ---------------------------------------------------------------------------
 # Contacts. Notation:
