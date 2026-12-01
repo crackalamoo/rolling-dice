@@ -229,6 +229,32 @@ def clip_polygon(points, side_normal, side_max):
 
     return clipped
 
+def face_contacts(x_ref, R_ref, x_other, R_other, ref_normal):
+    """
+    Find the contact points when the contact normal comes from a die's face.
+    """
+    half = DICE_SIZE / 2.0
+    face_axis, face_sign = closest_face(R_ref, ref_normal)
+    other_face = closest_face(R_other, -ref_normal)
+    other_face_corners = face_corners(x_other, R_other, *other_face)
+    points = other_face_corners
+    u = R_ref[:, (face_axis + 1) % 3] * face_sign
+    v = R_ref[:, (face_axis + 2) % 3] * face_sign
+    side_normals = [u, v, -u, -v]
+    for side_normal in side_normals:
+        side_max = np.dot(x_ref, side_normal) + half
+        points = clip_polygon(points, side_normal, side_max)
+
+    # remove candidate contact points that don't overlap
+    contacts = []
+    for point in points:
+        ref_max = np.dot(x_ref, ref_normal) + half
+        depth = ref_max - np.dot(point, ref_normal)
+        if depth >= 0:
+            contacts.append((point, depth))
+
+    return contacts
+
 
 # ---------------------------------------------------------------------------
 # Contacts. Notation:
