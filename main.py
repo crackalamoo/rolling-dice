@@ -1,7 +1,6 @@
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation
-from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 from simulation import *
 from animation import *
 
@@ -20,6 +19,8 @@ def update_lines(num, step_arrs, lines, plots):
 
 dice = draw_dice(N_STEPS, N_DICE)
 
+plt.rcParams['axes3d.mouserotationstyle'] = 'azel'
+
 fig = plt.figure()
 ax = fig.add_subplot(projection="3d")
 
@@ -29,9 +30,14 @@ print(dice[2][0].shape)
 # collections = [Poly3DCollection([list(zip(steps[0, 0], steps[0, 1], steps[0, 2]))]) for steps in dice[2]]
 # ax.add_collection3d(collections[0])
 
-ax.set(xlim3d=(-1, 1), xlabel='X')
-ax.set(ylim3d=(-1, 1), ylabel='Y')
-ax.set(zlim3d=(0, 1), zlabel='Z')
+# Fit the axes to every position the dice reach over the whole animation
+all_points = np.concatenate([d.transpose(1, 0, 2).reshape(3, -1) for d in dice[0]], axis=1)
+mins, maxs = all_points.min(axis=1), all_points.max(axis=1)
+center_xy = (mins[:2] + maxs[:2]) / 2
+half_span = max(maxs[:2] - mins[:2]) / 2 + 0.1 * DICE_SIZE
+ax.set(xlim3d=(center_xy[0] - half_span, center_xy[0] + half_span), xlabel='X')
+ax.set(ylim3d=(center_xy[1] - half_span, center_xy[1] + half_span), ylabel='Y')
+ax.set(zlim3d=(0, max(maxs[2], 1)), zlabel='Z')
 ax.set_aspect('equal')
 
 ani = animation.FuncAnimation(
